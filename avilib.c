@@ -2076,9 +2076,25 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 						AVI->track[AVI->aptr].a_codech_off = header_offset + i;
 
 					}
-					else if (strnicmp ((char*)hdrl_data+i,"iavs",4) ==0 && ! auds_strh_seen) {
-						GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[avilib] AVILIB: error - DV AVI Type 1 no supported\n"));
-						ERR_EXIT(AVI_ERR_READ)
+					else if (strnicmp ((char*)hdrl_data+i,"iavs",4) ==0 && ! auds_strh_seen && !vids_strh_seen) {
+						/* Bevara: type-1 DV. The only stream holds the DV frames, and the
+						   sound stays inside them: it is read as a video stream here, and
+						   dmx_avi.c sends its frames on an audio pid too. */
+						if ( (i+32+4>hdrl_len) || (i+sizeof(alAVISTREAMHEADER))>hdrl_len ) ERR_EXIT(AVI_ERR_READ)
+
+						memcpy(AVI->compressor,hdrl_data+i+4,4);
+						AVI->compressor[4] = 0;
+						AVI->v_codech_off = header_offset + i+4;
+						scale = str2ulong(hdrl_data+i+20);
+						rate  = str2ulong(hdrl_data+i+24);
+						if(scale!=0) AVI->fps = (double)rate/(double)scale;
+						AVI->video_frames = str2ulong(hdrl_data+i+32);
+						AVI->video_strn = num_stream;
+						AVI->max_len = 0;
+						AVI->dv_type1 = 1;
+						vids_strh_seen = 1;
+						lasttag = 1;
+						memcpy(&AVI->video_stream_header, hdrl_data + i, sizeof(alAVISTREAMHEADER));
 					}
 					else
 						lasttag = 0;
@@ -2097,7 +2113,15 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 				else if(strnicmp((char *)hdrl_data+i,"strf",4)==0)
 				{
 					i += 8;
-					if(lasttag == 1)
+					if((lasttag == 1) && AVI->dv_type1)
+					{
+						/* Bevara: a DVINFO, not a BITMAPINFOHEADER. The picture size comes
+						   from the frames, see avidmx_probe_dv. */
+						AVI->width = 720;
+						strcpy(AVI->compressor2, "dvsd");
+						vids_strf_seen = 1;
+					}
+					else if(lasttag == 1)
 					{
 						if (i+sizeof(alBITMAPINFOHEADER)>hdrl_len) ERR_EXIT(AVI_ERR_READ)
 
@@ -2380,6 +2404,7 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	AVI->video_tag[1] = AVI->video_strn%10 + '0';
 	AVI->video_tag[2] = 'd';
 	AVI->video_tag[3] = 'b';
+	if (AVI->dv_type1) AVI->video_tag[2] = AVI->video_tag[3] = '_'; /* Bevara: "00__" */
 
 	/* Audio tag is set to "99wb" if no audio present */
 	if(!AVI->track[0].a_chans) AVI->track[0].audio_strn = 99;

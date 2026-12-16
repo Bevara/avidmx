@@ -64,10 +64,64 @@ typedef struct
 	GF_Fraction64 duration;
 	Bool v_playing;
 	Bool v_init_play_done;
+	//Bevara: DV type 1, frames are sent on this pid too, for the sound they hold
+	GF_FilterPid *dv_aopid;
+	Bool dv_aplaying;
+	//Bevara: unframed video has its timing set by the reframer
+	Bool v_framed;
+	//Bevara: codecs with frames of a few bytes, that say "no change"
+	Bool v_small_frames;
 
 	GF_List *audios;
 } GF_AVIDmxCtx;
 
+
+//Bevara: Cinepak, Microsoft Video 1 and Microsoft RLE
+static Bool avidmx_wants_depth(u32 codecid)
+{
+	switch (codecid) {
+	case GF_4CC('c','v','i','d'):
+	case GF_4CC('C','V','I','D'):
+	case GF_4CC('C','R','A','M'):
+	case GF_4CC('c','r','a','m'):
+	case GF_4CC('M','S','V','C'):
+	case GF_4CC('m','s','v','c'):
+	case GF_4CC('W','H','A','M'):
+	case GF_4CC('w','h','a','m'):
+	case GF_4CC('m','r','l','e'):
+		return GF_TRUE;
+	default:
+		return GF_FALSE;
+	}
+}
+
+//Bevara: DV frames describe themselves. Gets the number of lines, and the sample
+//rate from the first frame that has sound: a capture may start with some that
+//have none. 0 if there is no sound.
+static void avidmx_probe_dv(GF_AVIDmxCtx *ctx, u32 *height, u32 *sample_rate)
+{
+	u32 i, nb_frames = (u32) AVI_video_frames(ctx->avi);
+	u8 sync[4], pack[5];
+	FILE *fp = gf_fopen(ctx->src_url, "rb");
+
+	*height = 0;
+	*sample_rate = 0;
+	if (!fp) return;
+	if (nb_frames > 12) nb_frames = 12;
+	for (i=0; (i<nb_frames) && !*sample_rate; i++) {
+		static const u32 rates[8] = {48000, 44100, 32000};
+		u64 pos = AVI_get_video_position(ctx->avi, i);
+		if (AVI_frame_size(ctx->avi, i) < 120000) continue;
+		gf_fseek(fp, pos, SEEK_SET);
+		if (gf_fread(sync, 4, fp) != 4) break;
+		if (!*height) *height = (sync[3] & 0x80) ? 576 : 480;
+		//audio source pack: fourth audio block of the first sequence, after its 3-byte block id
+		gf_fseek(fp, pos + (6 + 3*16) * 80 + 3, SEEK_SET);
+		if (gf_fread(pack, 5, fp) != 5) break;
+		if (pack[0] == 0x50) *sample_rate = rates[(pack[4] >> 3) & 7];
+	}
+	gf_fclose(fp);
+}
 
 static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 {
@@ -150,6 +204,10 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 //		GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[AVIDmx] Video format %s not compliant with MPEG-4 Visual - please recompress the file first\n", comp));
 		codecid = GF_CODECID_MSPEG4_V3;
 		unframed = GF_FALSE;
+	} else if ((comp[0]==1 || comp[0]==2) && !comp[1]) {
+		//Bevara: not a four character code but BI_RLE8 and BI_RLE4, Microsoft RLE
+		codecid = GF_4CC('m','r','l','e');
+		unframed = GF_FALSE;
 	} else if (!comp[0]) {
 		codecid = GF_CODECID_RAW;
 		pfmt = GF_PIXEL_BGR;
@@ -160,8 +218,10 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 	}
 
 	ctx->v_in_use = GF_FALSE;
+	ctx->v_framed = !unframed;
+	ctx->v_small_frames = GF_FALSE;
 	if (codecid) {
-		u32 w, h;
+		u32 w, h, dv_rate=0;
 		if (!ctx->v_opid) {
 			ctx->v_opid = gf_filter_pid_new(filter);
 		}
@@ -179,6 +239,8 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 		gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_FPS, &PROP_FRAC( ctx->fps ) );
 		w = AVI_video_width(ctx->avi);
 		h = AVI_video_height(ctx->avi);
+		if (ctx->avi->dv_type1)
+			avidmx_probe_dv(ctx, &h, &dv_rate);
 		gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_WIDTH, &PROP_UINT( w ) );
 		gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_HEIGHT, &PROP_UINT( h ) );
 		gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_DURATION, &PROP_FRAC64( dur ) );
@@ -198,6 +260,28 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 		}
 		if (ctx->noreframe)
 			gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_UNFRAMED, NULL);
+
+		//Bevara: the decoders of 1990s codecs need the depth, their palette being
+		//in the decoder config above. No other decoder is given it: for those it
+		//would be read as bits per component.
+		if (!pfmt && !unframed && ctx->avi->bitmap_info_header && avidmx_wants_depth(codecid)) {
+			gf_filter_pid_set_property(ctx->v_opid, GF_PROP_PID_BIT_DEPTH_Y, &PROP_UINT(ctx->avi->bitmap_info_header->bi_bit_count) );
+			ctx->v_small_frames = GF_TRUE;
+		}
+
+		if (dv_rate) {
+			if (!ctx->dv_aopid)
+				ctx->dv_aopid = gf_filter_pid_new(filter);
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_AUDIO) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_CODECID, &PROP_UINT(GF_4CC('d','v','a','u')) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_TIMESCALE, &PROP_UINT(ctx->fps.num) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_ID, &PROP_UINT(2) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_CLOCK_ID, &PROP_UINT(sync_id) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(dv_rate) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(2) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_DURATION, &PROP_FRAC64(dur) );
+			gf_filter_pid_set_property(ctx->dv_aopid, GF_PROP_PID_PLAYBACK_MODE, &PROP_UINT(GF_PLAYBACK_MODE_FASTFORWARD) );
+		}
 	}
 
 	unframed = GF_FALSE;
@@ -385,6 +469,10 @@ GF_Err avidmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove
 			gf_filter_pid_remove(ctx->v_opid);
 			ctx->v_opid = NULL;
 		}
+		if (ctx->dv_aopid) {
+			gf_filter_pid_remove(ctx->dv_aopid);
+			ctx->dv_aopid = NULL;
+		}
 		while (gf_list_count(ctx->audios) ) {
 			AVIAstream *st = gf_list_pop_back(ctx->audios);
 			if (st->opid)
@@ -443,6 +531,11 @@ static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 	switch (evt->base.type) {
 	case GF_FEVT_PLAY:
 		gf_filter_post_process_task(filter);
+		if (ctx->dv_aopid && (evt->base.on_pid==ctx->dv_aopid)) {
+			//follows the video, whose frames it shares
+			ctx->dv_aplaying = GF_TRUE;
+			return GF_TRUE;
+		}
 		if (evt->base.on_pid==ctx->v_opid) {
 			u32 frame_idx = 0;
 			ctx->v_playing = GF_TRUE;
@@ -486,7 +579,9 @@ static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 		return GF_TRUE;
 
 	case GF_FEVT_STOP:
-		if (evt->base.on_pid==ctx->v_opid) {
+		if (ctx->dv_aopid && (evt->base.on_pid==ctx->dv_aopid)) {
+			ctx->dv_aplaying = GF_FALSE;
+		} else if (evt->base.on_pid==ctx->v_opid) {
 			ctx->v_playing = GF_FALSE;
 		} else {
 			u32 i;
@@ -554,7 +649,10 @@ GF_Err avidmx_process(GF_Filter *filter)
 		return GF_OK;
 	}
 
-	if (ctx->v_in_use && ctx->v_playing && (ctx->cur_frame < ctx->nb_frames) && !gf_filter_pid_would_block(ctx->v_opid) ) {
+	if (ctx->v_in_use && (ctx->cur_frame < ctx->nb_frames)
+		&& ((ctx->v_playing && !gf_filter_pid_would_block(ctx->v_opid))
+			|| (ctx->dv_aplaying && !gf_filter_pid_would_block(ctx->dv_aopid)))
+	) {
 		u32 key;
 		u64 file_offset, cts;
 		u8 *pck_data;
@@ -566,9 +664,13 @@ GF_Err avidmx_process(GF_Filter *filter)
 		//remove dummy frames
 		else {
 			file_offset = (u64) AVI_get_video_position(ctx->avi, ctx->cur_frame);
-			cts = ctx->nb_frame_sent * ctx->fps.den;
+			//Bevara: an empty chunk is a frame that was dropped, or that repeats the
+			//previous one: the next frames keep their time. Unframed video is left
+			//to its reframer
+			cts = (u64) (ctx->v_framed ? ctx->cur_frame : ctx->nb_frame_sent) * ctx->fps.den;
 
-			if (size > 4) {
+			if ((size > 4) || ctx->v_small_frames) {
+				GF_FilterPacket *a_pck = NULL;
 				GF_FilterPacket *dst_pck = gf_filter_pck_new_alloc(ctx->v_opid, size, &pck_data);
 				if (!dst_pck) return GF_OUT_OF_MEM;
 				AVI_read_frame(ctx->avi, pck_data, &key);
@@ -577,7 +679,17 @@ GF_Err avidmx_process(GF_Filter *filter)
 				gf_filter_pck_set_duration(dst_pck, ctx->fps.den);
 				gf_filter_pck_set_framing(dst_pck, GF_TRUE, GF_TRUE);
 				if (key) gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+				if (ctx->dv_aopid) {
+					a_pck = gf_filter_pck_new_ref(ctx->dv_aopid, 0, 0, dst_pck);
+					if (a_pck) {
+						gf_filter_pck_set_cts(a_pck, cts);
+						gf_filter_pck_set_duration(a_pck, ctx->fps.den);
+						gf_filter_pck_set_framing(a_pck, GF_TRUE, GF_TRUE);
+						gf_filter_pck_set_sap(a_pck, GF_FILTER_SAP_1);
+					}
+				}
 				gf_filter_pck_send(dst_pck);
+				if (a_pck) gf_filter_pck_send(a_pck);
 				ctx->nb_frame_sent++;
 			} else {
 				AVI_read_frame(ctx->avi, NULL, &key);
@@ -592,11 +704,13 @@ GF_Err avidmx_process(GF_Filter *filter)
 		else if (!ctx->video_done) {
 			ctx->video_done = GF_TRUE;
 			gf_filter_pid_set_eos(ctx->v_opid);
+			if (ctx->dv_aopid) gf_filter_pid_set_eos(ctx->dv_aopid);
 		}
 	} else if (!ctx->v_in_use || (ctx->cur_frame >= ctx->nb_frames)) {
 		if (!ctx->video_done) {
 			if (ctx->v_in_use) {
 				gf_filter_pid_set_eos(ctx->v_opid);
+				if (ctx->dv_aopid) gf_filter_pid_set_eos(ctx->dv_aopid);
 			}
 			ctx->video_done = GF_TRUE;
 		}

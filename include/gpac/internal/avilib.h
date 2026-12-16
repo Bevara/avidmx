@@ -234,6 +234,7 @@ typedef struct
 
 	void*		extradata;
 	unsigned int extradata_size;
+	int dv_type1;             /* Bevara: set to 1 if the video stream is an "iavs" one, DV frames with their sound inside */
 
 	// add a new riff chunk after this amount of bytes
 	u64 new_riff_threshold;

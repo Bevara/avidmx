@@ -1,6 +1,6 @@
 {
     "name": "avidmx",
-    "version": "1.0.2",
+    "version": "1.0.10",
     "description": "AVI demultiplexer",
     "filters": [
         "avidmx"
