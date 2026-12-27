@@ -1,6 +1,6 @@
 {
     "name": "avidmx",
-    "version": "1.0.10",
+    "version": "1.0.13",
     "description": "AVI demultiplexer",
     "filters": [
         "avidmx"
@@ -27,7 +27,8 @@
         "mm_solver_1.0.8",
         "mm_solver_1.0.9",
         "mm_solver_1.0.17",
-        "mm_solver_1.0.18"
+        "mm_solver_1.0.18",
+        "mm_solver_1.0.19"
     ],
     "runtime": {
         "avidmx": {
