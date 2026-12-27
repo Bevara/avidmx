@@ -39,8 +39,12 @@ typedef struct
 	u32 stream_num;
 	Bool in_use;
 	u32 aud_frame, audio_bps, nb_channels, freq;
-	u64 audio_ts, seek_to_ts;
+	u64 audio_ts;
 	Bool audio_done, is_aac, playing, init_play_done;
+	//Bevara: the next packet gives the time reached by a seek to the reframer
+	Bool send_ts, is_mpga, is_pcm;
+	//Bevara: bytes of the next chunk that come before the time of the seek
+	u32 skip;
 } AVIAstream;
 
 
@@ -55,6 +59,8 @@ typedef struct
 	GF_FilterPid *v_opid;
 	Bool v_in_use, video_done;
 	u32 nb_frames, cur_frame, nb_frame_sent;
+	//Bevara: frames before this one are decoded, not shown
+	u32 seek_frame;
 	u32 dummy, nvops;
 	const char *src_url;
 	avi_t *avi;
@@ -288,6 +294,7 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 	count = AVI_audio_tracks(ctx->avi);
 	for (i=0; i<count; i++) {
 		u32 a_fmt, afmt=0, nb_bits;
+		Bool is_mpga = GF_FALSE;
 		AVI_set_audio_track(ctx->avi, i);
 
 		codecid = 0;
@@ -357,6 +364,7 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 			break;
 		case WAVE_FORMAT_MP3:
 			codecid = GF_CODECID_MPEG_AUDIO;
+			is_mpga = GF_TRUE;
 			unframed = GF_TRUE;
 			break;
 		case WAVE_FORMAT_AAC_ADTS:
@@ -392,6 +400,7 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 			st->stream_num = i;
 			if (!sync_id) sync_id = 2 + st->stream_num;
 			st->audio_done = GF_FALSE;
+			st->is_mpga = is_mpga;
 
 			if (codecid==GF_CODECID_MPEG_AUDIO) {
 				u32 cid=0;
@@ -423,6 +432,7 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 
 			gf_filter_pid_set_property(st->opid, GF_PROP_PID_PLAYBACK_MODE, &PROP_UINT(GF_PLAYBACK_MODE_FASTFORWARD ) );
 			st->audio_bps = 0;
+			st->is_pcm = GF_FALSE;
 			if (unframed) {
 				gf_filter_pid_set_property(st->opid, GF_PROP_PID_UNFRAMED, &PROP_BOOL( GF_TRUE ) );
 				gf_filter_pid_set_property(st->opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(st->freq) );
@@ -431,6 +441,7 @@ static void avidmx_setup(GF_Filter *filter, GF_AVIDmxCtx *ctx)
 					gf_filter_pid_set_property(st->opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(afmt) );
 				}
 				st->audio_bps = AVI_audio_bits(ctx->avi);
+				st->is_pcm = (codecid==GF_CODECID_RAW) && st->nb_channels && (st->audio_bps>=8) && !(st->audio_bps%8);
 				gf_filter_pid_set_property(st->opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(st->freq) );
 
 				if (codecid == GF_CODECID_AAC_MPEG4) {
@@ -524,6 +535,123 @@ GF_Err avidmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove
 	return GF_OK;
 }
 
+/*Bevara: moves the video to a time. Reading starts at the last key frame before it,
+the frames in between being marked as not to be shown: a decoder started anywhere else
+has no reference picture. The time of unframed video is the number of frames sent, it is
+counted again up to there*/
+static void avidmx_seek_video(GF_AVIDmxCtx *ctx, Double start_range)
+{
+	u32 i, sent=0, key=0, key_sent=0;
+	Bool has_key = GF_FALSE;
+	u32 target = (u32) (start_range * ctx->fps.num / ctx->fps.den);
+
+	for (i=0; i<ctx->nb_frames; i++) {
+		if (ctx->avi->video_index && (ctx->avi->video_index[i].key==0x10)) {
+			has_key = GF_TRUE;
+			key = i;
+			key_sent = sent;
+		}
+		if ((ctx->v_framed ? i : sent) >= target) break;
+		if (i+1 == ctx->nb_frames) break;
+		if ((AVI_frame_size(ctx->avi, i) > 4) || ctx->v_small_frames) sent++;
+	}
+	//an index that names no key frame: start from the frame asked for
+	if (!has_key) {
+		key = i;
+		key_sent = sent;
+	}
+	ctx->seek_frame = i;
+	ctx->cur_frame = key;
+	ctx->nb_frame_sent = key_sent;
+	AVI_set_video_position(ctx->avi, key);
+}
+
+/*Bevara: chunks of constant bitrate MP3 start anywhere in a frame. The reframer would
+take for a header any two bytes that look like one, and announce another sample rate:
+start from a frame that two others follow. Returns the bytes to skip*/
+static u32 avidmx_mpga_sync(GF_AVIDmxCtx *ctx, AVIAstream *st)
+{
+	u8 data[6000];
+	int continuous;
+	u32 i, j, pos, size;
+	s32 len;
+	track_t *track = &ctx->avi->track[st->stream_num];
+
+	memset(data, 0, sizeof(data));
+	len = AVI_read_audio(ctx->avi, data, sizeof(data), &continuous);
+	track->audio_posc = st->aud_frame;
+	track->audio_posb = 0;
+	for (i=0; (s32) i + 4 <= len; i++) {
+		pos = i;
+		for (j=0; j<3; j++) {
+			if ((s32) pos + 4 > len) break;
+			//same sync word, version and layer all along, and the sample rate of the track
+			u32 hdr = GF_4CC(data[pos], data[pos+1], data[pos+2], data[pos+3]);
+			if ((data[pos] != 0xFF) || ((data[pos+1] & 0xE0) != 0xE0) || ((data[pos+1] ^ data[i+1]) & 0xFE)) break;
+			if (gf_mp3_sampling_rate(hdr) != st->freq) break;
+			size = gf_mp3_frame_size(hdr);
+			if (!size) break;
+			pos += size;
+		}
+		if ((j==3) || (j && ((s32) pos + 4 > len))) return i;
+	}
+	return 0;
+}
+
+/*Bevara: moves an audio track to the chunk that holds a time, forward or backward*/
+static void avidmx_seek_audio(GF_AVIDmxCtx *ctx, AVIAstream *st, Double start_range)
+{
+	s32 size;
+	u64 units=0;
+	u64 seek_ts = (u64) (start_range * st->freq);
+	//what the stream header says: units of sample_size bytes, or chunks when it is 0,
+	//that last dw_scale/dw_rate seconds. alAVISTREAMHEADER has a field too many and one
+	//misplaced, the sample size of the file (byte 44) is under the name dw_quality
+	alAVISTREAMHEADER *hdr = &ctx->avi->stream_headers[st->stream_num];
+	u32 sample_size = hdr->dw_quality;
+
+	AVI_set_audio_track(ctx->avi, st->stream_num);
+	st->aud_frame = 0;
+	st->audio_ts = 0;
+	while ((size = AVI_audio_size(ctx->avi, st->aud_frame)) >= 0) {
+		u64 next_ts;
+		if (st->audio_bps && st->nb_channels) {
+			next_ts = st->audio_ts + (8*(u64)size) / (st->audio_bps * st->nb_channels);
+		} else if (st->is_aac) {
+			next_ts = st->audio_ts + 1024;
+		} else if (hdr->dw_rate && hdr->dw_scale) {
+			units += sample_size ? size : 1;
+			next_ts = gf_timestamp_rescale(sample_size ? units / sample_size : units, hdr->dw_rate, (u64) hdr->dw_scale * st->freq);
+		} else {
+			break;
+		}
+		if (next_ts > seek_ts) break;
+		st->audio_ts = next_ts;
+		st->aud_frame++;
+	}
+	ctx->avi->track[st->stream_num].audio_posc = st->aud_frame;
+	ctx->avi->track[st->stream_num].audio_posb = 0;
+	st->send_ts = GF_TRUE;
+	st->skip = 0;
+
+	if (st->is_mpga && sample_size && hdr->dw_rate && st->aud_frame && (size >= 0)) {
+		st->skip = avidmx_mpga_sync(ctx, st);
+		st->audio_ts += gf_timestamp_rescale(st->skip / sample_size, hdr->dw_rate, (u64) hdr->dw_scale * st->freq);
+		while (((size = AVI_audio_size(ctx->avi, st->aud_frame)) >= 0) && ((u32) size <= st->skip)) {
+			st->skip -= size;
+			st->aud_frame++;
+		}
+		ctx->avi->track[st->stream_num].audio_posc = st->aud_frame;
+		ctx->avi->track[st->stream_num].audio_posb = st->skip;
+	}
+	//a chunk may last half a second or more
+	else if (st->is_pcm && (size > 0) && (seek_ts > st->audio_ts)) {
+		st->skip = (u32) (seek_ts - st->audio_ts) * (st->audio_bps/8 * st->nb_channels);
+		st->audio_ts = seek_ts;
+		ctx->avi->track[st->stream_num].audio_posb = st->skip;
+	}
+}
+
 static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 {
 	GF_AVIDmxCtx *ctx = gf_filter_get_udta(filter);
@@ -537,7 +665,6 @@ static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 			return GF_TRUE;
 		}
 		if (evt->base.on_pid==ctx->v_opid) {
-			u32 frame_idx = 0;
 			ctx->v_playing = GF_TRUE;
 			ctx->video_done = GF_FALSE;
 			if ((evt->play.start_range==0) && !ctx->v_init_play_done) {
@@ -545,19 +672,7 @@ static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 				return GF_TRUE;
 			}
 			ctx->v_init_play_done = GF_TRUE;
-			frame_idx = (u32) (ctx->avi->fps * evt->play.start_range);
-			if (frame_idx) {
-#ifdef GPAC_ENABLE_COVERAGE
-				if (gf_sys_is_cov_mode()) {
-					AVI_seek_start(ctx->avi);
-				}
-#endif
-				AVI_set_video_position(ctx->avi, frame_idx);
-			} else {
-				AVI_seek_start(ctx->avi);
-				gf_filter_post_process_task(filter);
-			}
-			ctx->cur_frame = frame_idx;
+			avidmx_seek_video(ctx, evt->play.start_range);
 		} else {
 			u32 i;
 			for (i=0; i<gf_list_count(ctx->audios); i++) {
@@ -570,8 +685,7 @@ static Bool avidmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 					return GF_TRUE;
 				}
 				st->init_play_done = GF_TRUE;
-				AVI_set_audio_position(ctx->avi, 0);
-				st->seek_to_ts = (u32) (evt->play.start_range * st->freq);
+				avidmx_seek_audio(ctx, st, evt->play.start_range);
 			}
 		}
 
@@ -679,6 +793,7 @@ GF_Err avidmx_process(GF_Filter *filter)
 				gf_filter_pck_set_duration(dst_pck, ctx->fps.den);
 				gf_filter_pck_set_framing(dst_pck, GF_TRUE, GF_TRUE);
 				if (key) gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+				if (ctx->cur_frame < ctx->seek_frame) gf_filter_pck_set_seek_flag(dst_pck, GF_TRUE);
 				if (ctx->dv_aopid) {
 					a_pck = gf_filter_pck_new_ref(ctx->dv_aopid, 0, 0, dst_pck);
 					if (a_pck) {
@@ -686,6 +801,7 @@ GF_Err avidmx_process(GF_Filter *filter)
 						gf_filter_pck_set_duration(a_pck, ctx->fps.den);
 						gf_filter_pck_set_framing(a_pck, GF_TRUE, GF_TRUE);
 						gf_filter_pck_set_sap(a_pck, GF_FILTER_SAP_1);
+						if (ctx->cur_frame < ctx->seek_frame) gf_filter_pck_set_seek_flag(a_pck, GF_TRUE);
 					}
 				}
 				gf_filter_pck_send(dst_pck);
@@ -734,25 +850,9 @@ GF_Err avidmx_process(GF_Filter *filter)
 		AVI_set_audio_track(ctx->avi, st->stream_num);
 		nb_active++;
 
-restart:
 		size = AVI_audio_size(ctx->avi, st->aud_frame);
-
-		if (st->seek_to_ts && size) {
-			if (st->seek_to_ts > st->audio_ts) {
-				st->aud_frame ++;
-				if (st->audio_bps && st->nb_channels) {
-					u32 nb_samples = (8*size) / (st->audio_bps * st->nb_channels);
-					st->audio_ts += nb_samples;
-				} else if (st->is_aac) {
-					st->audio_ts += 1024;
-				} else {
-					st->audio_ts ++;
-				}
-				goto restart;
-			}
-			else
-				st->seek_to_ts = 0;
-		}
+		if (st->skip && ((u32) size > st->skip)) size -= st->skip;
+		st->skip = 0;
 
 		if (size>0) {
 			int continuous;
@@ -777,7 +877,11 @@ restart:
 				gf_filter_pck_set_cts(dst_pck, st->audio_ts);
 				gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
 				st->audio_ts += 1024;
+			} else if (st->send_ts) {
+				//Bevara: the reframer counts from there
+				gf_filter_pck_set_cts(dst_pck, st->audio_ts);
 			}
+			st->send_ts = GF_FALSE;
 
 			if (continuous)
 				gf_filter_pck_set_byte_offset(dst_pck, file_offset);
